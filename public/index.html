@@ -514,7 +514,7 @@
   function epTitle(ep){
     var st = finaleStage(ep);
     if (st === 1) return "Finale \u00b7 Part 1";
-    if (st === 2) return "Finale \u00b7 Part 2 (Fire)";
+    if (st === 2) return "Finale \u00b7 Part 2";
     if (st === 3) return "Finale \u00b7 Final Tribal";
     return "Episode "+ep.number + (ep.isFinale ? " \u00b7 Finale" : "");
   }
@@ -1344,14 +1344,22 @@
   function mvpSection(draft, disabled, ep){
     var sec = el("div", {});
     var priorMvp = null, priorStreak = 0;
-    var priorEpisodes = episodeList().filter(function(e){return e.number < ep.number;}).sort(function(a,b){return b.number-a.number;});
-    if (priorEpisodes.length){
-      var prevEp = priorEpisodes[0];
-      var prevPick = myPicksCache[prevEp.number];
-      if (prevPick && prevPick.mvp){
-        priorMvp = prevPick.mvp;
-        var streaks = mvpStreaks(episodeList().filter(function(e){return e.number<=prevEp.number;}), myPicksCache);
-        priorStreak = streaks[prevEp.number] || 0;
+    // Earlier picks as they stand now. An earlier part that is still open (e.g. Finale Part 1
+    // while you're on Part 2) counts with the MVP its form pre-selects, so the streak builds
+    // across all finale parts even before each one is saved.
+    var priorEps = episodeList().filter(function(e){return e.number < ep.number;});
+    var effPicks = {}, carryMvp = null;
+    priorEps.forEach(function(e){
+      var p = myPicksCache[e.number];
+      var m = p && p.mvp ? p.mvp : (!e.locked ? carryMvp : null);
+      if (m) effPicks[e.number] = Object.assign({}, p || {}, {mvp:m});
+      carryMvp = m || null;
+    });
+    if (priorEps.length){
+      var prevEp = priorEps[priorEps.length-1];
+      if (effPicks[prevEp.number]){
+        priorMvp = effPicks[prevEp.number].mvp;
+        priorStreak = mvpStreaks(priorEps, effPicks)[prevEp.number] || 0;
       }
     }
     if (!draft.mvp && priorMvp) draft.mvp = priorMvp;

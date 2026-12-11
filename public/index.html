@@ -398,6 +398,7 @@
   var players = {};             // profiles.id -> {name, isCommissioner, historical}
 
   var activeTab = "picks";
+  var picksEpNum = null;        // which open episode/finale part My Picks is showing
   var myPicksCache = {};
   var myPicksLoaded = false;
   var leaderboardData = null;
@@ -495,6 +496,28 @@
   function episodeList(){
     return Object.keys(episodes).map(function(n){return episodes[n];}).sort(function(a,b){return a.number-b.number;});
   }
+  // Three-part finale: when three episodes are marked as finale, they are, in order,
+  // Part 1 (final 5 to 4), Part 2 (fire-making) and the Final Tribal (Sole Survivor only).
+  // With fewer than three, a finale episode works the old single-episode way.
+  function finaleParts(){
+    var f = episodeList().filter(function(e){ return e.isFinale; });
+    return f.length >= 3 ? f.slice(0,3) : null;
+  }
+  function finaleStage(ep){
+    var f = finaleParts();
+    if (!f) return 0;
+    for (var i=0;i<f.length;i++){ if (f[i].number === ep.number) return i+1; }
+    return 0;
+  }
+  function isWinnerOnly(ep){ return finaleStage(ep) === 3; }
+  function hasWinnerPick(ep){ var st = finaleStage(ep); return st ? st === 3 : !!ep.isFinale; }
+  function epTitle(ep){
+    var st = finaleStage(ep);
+    if (st === 1) return "Finale \u00b7 Part 1";
+    if (st === 2) return "Finale \u00b7 Part 2 (Fire)";
+    if (st === 3) return "Finale \u00b7 Final Tribal";
+    return "Episode "+ep.number + (ep.isFinale ? " \u00b7 Finale" : "");
+  }
   function fmtDate(iso){
     if (!iso) return "—";
     var d = new Date(iso);
@@ -532,7 +555,10 @@
   ========================================================================= */
   function catPoints(ep, cat){
     if (cat === "votedOff") return 100;
-    if (cat === "safe") return 10 * ep.number;
+    if (cat === "safe"){
+      var fp = finaleStage(ep) ? finaleParts() : null;
+      return 10 * (fp ? fp[0].number : ep.number);
+    }
     if (cat === "winner") return 500;
     var merged = !!ep.merged;
     if (cat === "reward" || cat === "immunity") return merged ? 100 : 50;
@@ -542,6 +568,10 @@
   function perfectBonus(ep){ return ep.merged ? 200 : 100; }
 
   function isCorrect(ep, cat, pickVal){
+    if (cat === "winner"){
+      var w = ep.results && ep.results.winner;
+      return !!pickVal && pickVal !== NO_PICK && pickVal === w;
+    }
     if (cat === "safe"){
       var voted = (ep.results && ep.results.votedOff) || [];
       return !!pickVal && pickVal !== NO_PICK && voted.indexOf(pickVal) === -1;
@@ -579,6 +609,37 @@
         return;
       }
 
+      if (isWinnerOnly(ep)){
+        var wLines = [];
+        var wOnlyOk = isCorrect(ep, "winner", pick.winner);
+        var wOnlyPts = wOnlyOk ? 500 : 0;
+        wLines.push({cat:"winner", label:"Sole Survivor", pick:pick.winner, correct:wOnlyOk, pts:wOnlyPts, max:500});
+        if (wOnlyOk){
+          var everSafe = sorted.filter(function(e){return e.number < ep.number;}).some(function(e){
+            var p = picksByEp[e.number]; return p && p.safe === pick.winner;
+          });
+          if (!everSafe){
+            wLines.push({cat:"finaleBonus", label:"Never-Safe Finale Bonus", pick:null, correct:true, pts:200, max:200});
+            wOnlyPts += 200;
+          }
+        }
+        var wMvpStreak = streaks[ep.number] || 0;
+        var wMvpBonus = 0;
+        if (pick.mvp && wMvpStreak > 0 && ep.results && ep.results.winner === pick.mvp){
+          wMvpBonus = wMvpStreak * 10;
+          wLines.push({cat:"mvp", label:"MVP Bonus ("+castawayName(pick.mvp)+" \u00d7 "+wMvpStreak+")", pick:pick.mvp, correct:true, pts:wMvpBonus, max:wMvpBonus});
+        }
+        var wAdj = (adjustments||[]).filter(function(a){return a.episodeNum === ep.number;})
+          .reduce(function(s,a){return s + (a.delta||0);}, 0);
+        if (wAdj !== 0){
+          wLines.push({cat:"adjustment", label:"Commissioner Adjustment", pick:null, correct:wAdj>=0, pts:wAdj, max:wAdj});
+        }
+        var wTotal = wOnlyPts + wMvpBonus + wAdj;
+        totals.points += wTotal;
+        perEpisode.push({episode:ep.number, submitted:true, lines:wLines, subtotal:wTotal, perfect:false, mvpBonus:wMvpBonus, adjustment:wAdj, total:wTotal});
+        return;
+      }
+
       var lines = [];
       var categoryPts = 0;
       var allCorrect = true;
@@ -593,7 +654,7 @@
         if (cat === "mystery" && ok) totals.mysteryCorrect += 1;
       });
 
-      if (ep.isFinale){
+      if (hasWinnerPick(ep)){
         var wOk = isCorrect(ep, "winner", pick.winner);
         var wPts = wOk ? 500 : 0;
         categoryPts += wPts;
@@ -1106,7 +1167,11 @@
   function renderMyPicks(){
     var wrap = el("div", {});
 
-    var ep = getActiveEpisode();
+    var openEps = episodeList().filter(function(e){ return !e.locked; });
+    var ep = null;
+    if (openEps.length){
+      ep = openEps.filter(function(e){ return e.number === picksEpNum; })[0] || openEps[0];
+    }
     if (!ep){
       wrap.appendChild(el("div", {class:"card"}, [
         el("div", {class:"empty-state"}, [
@@ -1124,12 +1189,27 @@
       return wrap;
     }
 
+    if (openEps.length > 1){
+      var sw = el("div", {class:"row", style:"margin-bottom:12px;"});
+      openEps.forEach(function(e){
+        var saved = !!(myPicksCache[e.number] && myPicksCache[e.number].submittedAt);
+        sw.appendChild(el("button", {
+          class:"btn sm"+(e.number===ep.number?" primary":""),
+          onclick:function(){ picksEpNum = e.number; render(); }
+        }, [epTitle(e) + (saved ? " \u2713" : "")]));
+      });
+      wrap.appendChild(sw);
+      if (finaleStage(ep)){
+        wrap.appendChild(el("div", {class:"small muted", style:"margin:-4px 0 12px;"}, ["The finale has three sets of picks. Save each part before the deadline."]));
+      }
+    }
+
     var pick = myPicksCache[ep.number] || {};
     var deadlinePassed = ep.picksDeadline && new Date(ep.picksDeadline).getTime() < Date.now();
 
     var header = el("div", {class:"card"});
     header.appendChild(el("div", {class:"row between"}, [
-      el("h2", {}, ["Episode "+ep.number + (ep.isFinale ? " · Finale" : "")]),
+      el("h2", {}, [epTitle(ep)]),
       el("span", {class:"pill "+(deadlinePassed?"closed":"live")}, [deadlinePassed ? "Picks Closed" : "Picks Open"])
     ]));
     if (!deadlinePassed){
@@ -1147,6 +1227,11 @@
     var draft = Object.assign({}, pick);
 
     var form = el("div", {class:"card"});
+    if (isWinnerOnly(ep)){
+      form.appendChild(mvpSection(draft, deadlinePassed, ep));
+      form.appendChild(el("div", {class:"divider"}));
+      form.appendChild(pickerSection("winner", "Who will the jury vote Sole Survivor?", draft, deadlinePassed, ep));
+    } else {
     form.appendChild(mvpSection(draft, deadlinePassed, ep));
     form.appendChild(el("div", {class:"divider"}));
     form.appendChild(pickerSection("reward", "Who wins the Reward challenge?", draft, deadlinePassed, ep));
@@ -1161,9 +1246,10 @@
       form.appendChild(pickerSection("mystery", "Mystery Question", draft, deadlinePassed, ep));
     }
 
-    if (ep.isFinale){
+    if (hasWinnerPick(ep)){
       form.appendChild(el("div", {class:"divider"}));
       form.appendChild(pickerSection("winner", "Who wins Survivor?", draft, deadlinePassed, ep));
+    }
     }
 
     if (!deadlinePassed){
@@ -1299,9 +1385,10 @@
   }
 
   async function savePick(ep, draft){
-    var required = ["reward","immunity","votedOff","safe"];
-    if (ep.mysteryQuestion) required.push("mystery");
-    if (ep.isFinale) required.push("winner");
+    var winnerOnly = isWinnerOnly(ep);
+    var required = winnerOnly ? [] : ["reward","immunity","votedOff","safe"];
+    if (ep.mysteryQuestion && !winnerOnly) required.push("mystery");
+    if (hasWinnerPick(ep)) required.push("winner");
     for (var i=0;i<required.length;i++){
       if (!draft[required[i]]){ toast("Fill in: "+CAT_LABEL[required[i]], true); return; }
     }
@@ -1443,7 +1530,7 @@
   function renderEpisodeCard(ep){
     var card = el("div", {class:"card"});
     card.appendChild(el("div", {class:"row between"}, [
-      el("h2", {}, ["Episode "+ep.number + (ep.isFinale ? " · Finale" : "")]),
+      el("h2", {}, [epTitle(ep)]),
       el("span", {class:"pill "+(ep.locked?"closed":"live")}, [ep.locked ? "Scored" : "Open"])
     ]));
     if (!ep.locked){
@@ -1456,8 +1543,9 @@
       return CAT_LABEL[cat]+": "+(arr.length ? arr.map(castawayName).join(", ") : "No Pick");
     };
     card.appendChild(el("div", {class:"small", style:"display:flex; flex-direction:column; gap:3px; margin-bottom:14px;"}, [
-      resultLine("reward"), resultLine("immunity"), resultLine("votedOff"), resultLine("mystery"),
-      ep.isFinale ? ("Winner: "+castawayName(r.winner)) : null
+      isWinnerOnly(ep) ? null : resultLine("reward"), isWinnerOnly(ep) ? null : resultLine("immunity"),
+      isWinnerOnly(ep) ? null : resultLine("votedOff"), isWinnerOnly(ep) ? null : resultLine("mystery"),
+      hasWinnerPick(ep) ? ("Sole Survivor: "+castawayName(r.winner)) : null
     ].filter(Boolean).map(function(t){ return el("div",{},[t]); })));
 
     var rowsWrap = el("div", {style:"border-top:1px solid var(--border);"});
@@ -1711,6 +1799,10 @@
   async function applyImportDraft(){
     var d = importDraft;
     if (!d) return;
+    var target = episodes[String(d.episodeNum)];
+    if (target && finaleStage(target)){
+      toast("Episode "+d.episodeNum+" is part of the finale. Score finale parts from Enter Results instead.", true); return;
+    }
     if (!confirm("Lock/score Episode "+d.episodeNum+" with these results? This updates the live database.")) return;
     try {
       for (var i=0;i<d.tribeChanges.length;i++){
@@ -1850,7 +1942,7 @@
       card.appendChild(el("p", {class:"small muted"}, ["No episode is currently open for picks."]));
       return card;
     }
-    card.appendChild(el("p", {class:"small muted"}, ["Episode "+ep.number+" — who's submitted picks."]));
+    card.appendChild(el("p", {class:"small muted"}, [epTitle(ep)+" — who's submitted picks."]));
 
     if (pickStatusEpisodeNum !== ep.number) pickStatusData = null;
     if (!pickStatusData && !pickStatusLoading) loadPickStatus(ep.number);
@@ -1977,7 +2069,45 @@
         isFinale: finaleCheck.checked
       });
     }}, ["Create Episode"]));
+
+    card.appendChild(el("div", {class:"divider"}));
+    card.appendChild(el("h3", {}, ["Or open the Finale"]));
+    card.appendChild(el("p", {class:"small muted", style:"margin-top:-4px;"}, [
+      "Uses the Episode # and Picks Deadline above, and creates three sets of picks that share that deadline: "+
+      "Part 1 (final 5 to 4, all standard questions), Part 2 (immunity winner picks a finalist, other two make fire, all standard questions), "+
+      "and Final Tribal (MVP + Sole Survivor pick, 500 pts). Parts 1 and 2 score at post-merge values."
+    ]));
+    var fq1 = el("textarea", {class:"native", rows:"2", placeholder:"Part 1 Mystery Question (optional)"});
+    var fq2 = el("textarea", {class:"native", rows:"2", placeholder:"Part 2 Mystery Question (optional)"});
+    card.appendChild(el("div", {class:"form-grid", style:"margin-bottom:14px;"}, [fq1, fq2]));
+    card.appendChild(el("button", {class:"btn primary", onclick:function(){
+      createFinale({
+        number: parseInt(numInput.value,10),
+        picksDeadline: deadlineInput.value ? new Date(deadlineInput.value).toISOString() : null,
+        q1: fq1.value.trim() || null,
+        q2: fq2.value.trim() || null
+      });
+    }}, ["Create Finale (3 Parts)"]));
     return card;
+  }
+
+  async function createFinale(d){
+    if (!d.number || !d.picksDeadline){ toast("Episode number and deadline are required.", true); return; }
+    var n = d.number;
+    for (var k=0;k<3;k++){
+      if (episodes[String(n+k)]){ toast("Episode "+(n+k)+" already exists. Use a higher Episode #.", true); return; }
+    }
+    if (episodeList().some(function(e){ return e.isFinale; })){
+      toast("An episode is already marked as the finale. Clear that first.", true); return;
+    }
+    if (!confirm("Open the three-part finale as episodes "+n+", "+(n+1)+" and "+(n+2)+"?")) return;
+    try {
+      await episodesCol().doc(String(n)).set({number:n, picksDeadline:d.picksDeadline, mysteryQuestion:d.q1, merged:true, isFinale:true, locked:false, results:null});
+      await episodesCol().doc(String(n+1)).set({number:n+1, picksDeadline:d.picksDeadline, mysteryQuestion:d.q2, merged:true, isFinale:true, locked:false, results:null});
+      await episodesCol().doc(String(n+2)).set({number:n+2, picksDeadline:d.picksDeadline, mysteryQuestion:null, merged:true, isFinale:true, locked:false, results:null});
+      toast("Finale opened with three sets of picks.");
+      await loadShared();
+    } catch(e){ toast("Failed: "+(e.message||e.code), true); }
   }
 
   async function createEpisode(data){
@@ -2004,7 +2134,7 @@
     }
     var select = el("select", {class:"native"});
     unlocked.forEach(function(e){
-      select.appendChild(el("option", {value:e.number}, ["Episode "+e.number]));
+      select.appendChild(el("option", {value:e.number}, [epTitle(e)]));
     });
     if (adminSelectedEpisode == null) adminSelectedEpisode = unlocked[0].number;
     select.value = adminSelectedEpisode;
@@ -2020,10 +2150,10 @@
       resultsDraft = draft;
     }
 
-    ["reward","immunity","votedOff"].concat(ep.mysteryQuestion?["mystery"]:[]).forEach(function(cat){
+    (isWinnerOnly(ep) ? [] : ["reward","immunity","votedOff"].concat(ep.mysteryQuestion?["mystery"]:[])).forEach(function(cat){
       card.appendChild(resultPicker(cat, draft));
     });
-    if (ep.isFinale){
+    if (hasWinnerPick(ep)){
       card.appendChild(el("label", {class:"field-label"}, ["Sole Survivor"]));
       card.appendChild(renderGroupedChips(allCastaways(), draft.winner, false, function(c){
         draft.winner = c.id; render();
@@ -2031,7 +2161,7 @@
     }
 
     card.appendChild(el("div", {class:"row"}, [
-      el("button", {class:"btn primary", onclick:function(){ lockEpisode(ep, draft); }}, ["Lock & Score Episode "+ep.number])
+      el("button", {class:"btn primary", onclick:function(){ lockEpisode(ep, draft); }}, ["Lock & Score "+epTitle(ep)])
     ]));
     card.appendChild(renderLockedEpisodesList(locked));
     return card;
@@ -2043,7 +2173,7 @@
     wrap.appendChild(el("label", {class:"field-label"}, ["Scored Episodes"]));
     locked.sort(function(a,b){return b.number-a.number;}).forEach(function(e){
       wrap.appendChild(el("div", {class:"row between", style:"padding:6px 0;"}, [
-        el("span", {class:"small"}, ["Episode "+e.number]),
+        el("span", {class:"small"}, [epTitle(e)]),
         el("button", {class:"btn sm", onclick:function(){ unlockEpisode(e); }}, ["Unlock to Edit"])
       ]));
     });
@@ -2097,7 +2227,7 @@
   }
 
   async function lockEpisode(ep, draft){
-    if (ep.isFinale && !draft.winner){ toast("Pick the Sole Survivor before locking the finale.", true); return; }
+    if (hasWinnerPick(ep) && !draft.winner){ toast("Pick the Sole Survivor before locking the Final Tribal.", true); return; }
     if (!confirm("Lock Episode "+ep.number+"? This scores everyone's picks. You can unlock later to correct mistakes.")) return;
     try {
       await episodesCol().doc(String(ep.number)).update({
@@ -2123,7 +2253,7 @@
       playerSelect.appendChild(el("option", {value:uid}, [label]));
     });
     var epSelect = el("select", {class:"native"});
-    episodeList().forEach(function(e){ epSelect.appendChild(el("option", {value:e.number}, ["Episode "+e.number])); });
+    episodeList().forEach(function(e){ epSelect.appendChild(el("option", {value:e.number}, [epTitle(e)])); });
     var deltaInput = el("input", {class:"native", type:"number", placeholder:"e.g. 50 or -25"});
     var noteInput = el("input", {class:"native", type:"text", placeholder:"Reason"});
 

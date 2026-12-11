@@ -271,6 +271,14 @@ module.exports = async function handler(req, res) {
     afterElim.forEach(function (c) { if (!c.eliminated) activeTribes[c.tribe] = true; });
     var merged = Object.keys(activeTribes).length <= 1;
 
+    // The three-part finale is scored by hand from the Admin tab; never overwrite it here.
+    var targetEp = await sb.from("episodes").select("is_finale").eq("number", parsedResults.episodeNum).maybeSingle();
+    if (targetEp.error) throw targetEp.error;
+    if (targetEp.data && targetEp.data.is_finale) {
+      log.push("Episode " + parsedResults.episodeNum + " is a finale part -- skipping automatic scoring.");
+      return res.status(200).json({ ok: true, log: log });
+    }
+
     var upsertEp = await sb.from("episodes").upsert(
       { number: parsedResults.episodeNum, locked: true, results: resultsSlugged, merged: merged },
       { onConflict: "number" }

@@ -1274,6 +1274,14 @@
     return used;
   }
 
+  // True when every remaining castaway has already been used as a Safe pick this window,
+  // so the player has nobody left to choose and Safe can't be required.
+  function noSafePicksLeft(epNum){
+    var used = usedSafePicks(epNum);
+    var pool = activeCastaways();
+    return pool.length > 0 && pool.every(function(c){ return used.indexOf(c.id) !== -1; });
+  }
+
   function renderGroupedChips(pool, selectedId, disabled, onSelect, extraClass, subtitle, isCardDisabled){
     var wrap = el("div", {});
     groupByTribe(pool).forEach(function(group){
@@ -1331,7 +1339,11 @@
     cat === "safe" ? function(c){ return exclude.indexOf(c.id)!==-1; } : null));
 
     if (cat === "safe" && exclude.length){
-      sec.appendChild(el("div", {class:"small muted", style:"margin-top:6px;"}, ["Grayed out: already used this window."]));
+      sec.appendChild(el("div", {class:"small muted", style:"margin-top:6px;"}, [
+        noSafePicksLeft(ep.number)
+          ? "You've already used everyone who's left, so there's no Safe pick for you here. You can save your picks without one (0 pts for Safe)."
+          : "Grayed out: already used this window."
+      ]));
     }
     return sec;
   }
@@ -1395,6 +1407,8 @@
   async function savePick(ep, draft){
     var winnerOnly = isWinnerOnly(ep);
     var required = winnerOnly ? [] : ["reward","immunity","votedOff","safe"];
+    var skipSafe = !winnerOnly && noSafePicksLeft(ep.number);
+    if (skipSafe) required = required.filter(function(c){ return c !== "safe"; });
     if (ep.mysteryQuestion && !winnerOnly) required.push("mystery");
     if (hasWinnerPick(ep)) required.push("winner");
     for (var i=0;i<required.length;i++){
@@ -1403,7 +1417,7 @@
     var body = {
       episodeNum: ep.number,
       reward: draft.reward, immunity: draft.immunity, votedOff: draft.votedOff,
-      safe: draft.safe, mystery: draft.mystery || null, mvp: draft.mvp || null,
+      safe: skipSafe ? null : (draft.safe || null), mystery: draft.mystery || null, mvp: draft.mvp || null,
       winner: draft.winner || null,
       submittedAt: new Date().toISOString()
     };
